@@ -331,11 +331,23 @@ async function sbPushMenu(){
   });
   const {error}=await sbClient.from('menu_items').upsert(payload,{onConflict:'id'});
   if(error)throw error;
+
+  // Make the database match the current local menu: remove products deleted locally.
+  const {data:existing,error:existingError}=await sbClient.from('menu_items').select('id');
+  if(existingError)throw existingError;
+  const keepIds=new Set(payload.map(x=>x.id));
+  const staleIds=(existing||[]).map(x=>x.id).filter(id=>!keepIds.has(id));
+  if(staleIds.length){
+   const {error:deleteError}=await sbClient.from('menu_items').delete().in('id',staleIds);
+   if(deleteError)throw new Error('Products were saved, but deleted products could not be removed. In Supabase, add the Admin delete menu policy. Details: '+deleteError.message);
+  }
+
   const {data,error:verifyError}=await sbClient.from('menu_items').select('id');
   if(verifyError)throw new Error('Save may have completed, but database verification failed: '+verifyError.message);
   const savedIds=new Set((data||[]).map(x=>x.id));
   const missing=payload.filter(x=>!savedIds.has(x.id));
-  if(missing.length)throw new Error('Only '+(payload.length-missing.length)+' of '+payload.length+' products are visible in the database. Check Supabase table permissions and RLS policies.');
+  const unexpected=[...(data||[])].filter(x=>!keepIds.has(x.id));
+  if(missing.length||unexpected.length)throw new Error('Database verification did not match the local menu. Missing: '+missing.length+'; extra: '+unexpected.length+'. Check Supabase permissions and RLS policies.');
   save('cfg');
   toast('✓ '+payload.length+' products saved and verified in Supabase');
   render();
