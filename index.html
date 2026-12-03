@@ -342,24 +342,28 @@ async function sbPushMenu(){
    byName.get(key).push(String(row.id));
   });
 
-  // Reconcile IDs against the actual row contents. A saved ID is retained when
-  // it still points to this product, or when its old row name is not another
-  // product in the current local menu (allowing an intentional product rename).
-  // If the ID currently belongs to a different product in this menu, rematch by
-  // name/category instead of overwriting that other product's database row.
-  items.forEach(item=>{
+  // Refuse ambiguous local products before changing anything.
+  const localCounts=new Map();
+  items.forEach(item=>{const key=normKey(item.n,item.g);localCounts.set(key,(localCounts.get(key)||0)+1)});
+  if([...localCounts.values()].some(count=>count>1))
+   throw new Error('Your local menu contains products with the same name and category. No database changes were made.');
+
+  // Preserve an exact saved link. If no valid link exists, only match a single
+  // remote row; never guess between duplicate database rows.
+  for(const item of items){
    const key=normKey(item.n,item.g);
    let id=item.db_id?String(item.db_id):'';
    const linkedRow=id?existingById.get(id):null;
    const linkedKey=linkedRow?normKey(linkedRow.name,linkedRow.category):'';
    const idBelongsToAnotherLocalProduct=!!linkedRow&&linkedKey!==key&&localKeys.has(linkedKey);
    if(!id||used.has(id)||!linkedRow||idBelongsToAnotherLocalProduct){
-    const matches=byName.get(key)||[];
-    id=matches.find(candidate=>!used.has(candidate))||crypto.randomUUID();
+    const matches=(byName.get(key)||[]).filter(candidate=>!used.has(candidate));
+    if(matches.length>1)throw new Error('More than one online row matches "'+item.n+'". No database changes were made; the duplicate records need safe ID matching first.');
+    id=matches.length===1?matches[0]:crypto.randomUUID();
    }
    item.db_id=id;
    used.add(id);
-  });
+  }
   // Persist the IDs before making network changes. If a later operation fails,
   // the next retry will reuse the same IDs instead of creating duplicate rows.
   save('cfg');
@@ -379,23 +383,19 @@ async function sbPushMenu(){
   const {error:upsertError}=await sbClient.from('menu_items').upsert(payload,{onConflict:'id'});
   if(upsertError)throw new Error('Products could not be saved: '+upsertError.message);
 
-  const keepIds=new Set(payload.map(item=>item.id));
-  const staleIds=rows.map(row=>row.id).filter(id=>!keepIds.has(id));
-  if(staleIds.length){
-   const {error:deleteError}=await sbClient.from('menu_items').delete().in('id',staleIds);
-   if(deleteError)throw new Error('Products were saved, but old rows could not be deleted. Check the Admin delete menu policy. Details: '+deleteError.message);
-  }
-
-  const {data:verified,error:verifyError}=await sbClient.from('menu_items').select('id');
+  // Never delete remote rows automatically. Verify every row we intended to
+  // save, while leaving unrelated/duplicate historical rows untouched.
+  const {data:verified,error:verifyError}=await sbClient.from('menu_items').select('id,name,category');
   if(verifyError)throw new Error('Save may have completed, but verification failed: '+verifyError.message);
-  const verifiedIds=new Set((verified||[]).map(row=>row.id));
-  const missing=payload.filter(item=>!verifiedIds.has(item.id));
-  const unexpected=(verified||[]).filter(row=>!keepIds.has(row.id));
-  if(missing.length||unexpected.length){
-   throw new Error('Online menu still differs from this menu. Missing: '+missing.length+'; extra: '+unexpected.length+'. Your product IDs have been saved locally, so retrying will not create new duplicates.');
-  }
+  const verifiedById=new Map((verified||[]).map(row=>[String(row.id),row]));
+  const missing=payload.filter(item=>{
+   const row=verifiedById.get(String(item.id));
+   return !row||String(row.name).trim()!==item.name||normKey(row.name,row.category)!==normKey(item.name,item.category);
+  });
+  if(missing.length)throw new Error('The database did not confirm '+missing.length+' of the saved products. No online rows were automatically deleted.');
+  const extraCount=Math.max(0,(verified||[]).length-payload.length);
   save('cfg');
-  toast('✓ '+payload.length+' products saved and verified in Supabase');
+  toast('✓ '+payload.length+' products saved and verified'+(extraCount?' · '+extraCount+' older/extra rows left untouched':''));
   render();
  }catch(e){toast('⚠ Save failed: '+(e.message||'check Supabase permissions'));}
  finally{sbBusy=false;}
@@ -410,6 +410,15 @@ async function sbPullMenu(){
   if(!Array.isArray(data)||data.length===0){
    toast('⚠ Supabase has no menu rows. Your current menu was NOT changed. Use Save menu online to upload it.');
    return;
+  }
+  const pullKeys=new Set();
+  for(const row of data){
+   const key=String(row.name||'').trim().toLowerCase()+'||'+String(row.category||'Other').trim().toLowerCase();
+   if(pullKeys.has(key)){
+    toast('⚠ Database contains duplicate products (including '+(row.name||'unnamed')+'). Your current local menu was NOT changed.');
+    return;
+   }
+   pullKeys.add(key);
   }
   const pulled=data.map((x,i)=>({id:Date.now()+i,db_id:x.id,n:x.name,i:'🍽',p:Number(x.price)||0,g:x.category||'Other',a:x.is_available!==false,desc:x.description||'',image_url:x.image_url||''}));
   cfg.mi=pulled;
