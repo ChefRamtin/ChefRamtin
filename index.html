@@ -324,30 +324,65 @@ async function sbPushMenu(){
  try{
   const items=Array.isArray(cfg.mi)?cfg.mi:[];
   if(!items.length)throw new Error('Your local menu is empty. Restore/import your menu before saving.');
-  const payload=items.map(x=>{
-   if(!x.db_id)x.db_id=crypto.randomUUID();
-   const price=Number(x.p);
-   return {id:x.db_id,name:String(x.n||'Unnamed').trim(),description:x.desc||null,price:Number.isFinite(price)?price:0,category:String(x.g||'Other'),image_url:x.image_url||null,is_available:x.a!==false};
-  });
-  const {error}=await sbClient.from('menu_items').upsert(payload,{onConflict:'id'});
-  if(error)throw error;
 
-  // Make the database match the current local menu: remove products deleted locally.
-  const {data:existing,error:existingError}=await sbClient.from('menu_items').select('id');
-  if(existingError)throw existingError;
-  const keepIds=new Set(payload.map(x=>x.id));
-  const staleIds=(existing||[]).map(x=>x.id).filter(id=>!keepIds.has(id));
+  // Read current rows first so products without a saved db_id can be matched
+  // to their existing Supabase row by name and category. This prevents a new
+  // UUID being generated on every retry after a failed sync.
+  const {data:existing,error:existingError}=await sbClient.from('menu_items').select('id,name,category');
+  if(existingError)throw new Error('Could not read the current online menu: '+existingError.message);
+  const rows=Array.isArray(existing)?existing:[];
+  const used=new Set();
+  const normKey=(name,category)=>String(name||'').trim().toLowerCase()+'||'+String(category||'Other').trim().toLowerCase();
+  const byName=new Map();
+  rows.forEach(row=>{
+   const key=normKey(row.name,row.category);
+   if(!byName.has(key))byName.set(key,[]);
+   byName.get(key).push(row.id);
+  });
+
+  items.forEach(item=>{
+   let id=item.db_id;
+   if(!id||used.has(id)){
+    const matches=byName.get(normKey(item.n,item.g))||[];
+    id=matches.find(candidate=>!used.has(candidate))||crypto.randomUUID();
+    item.db_id=id;
+   }
+   used.add(id);
+  });
+  // Persist the IDs before making network changes. If a later operation fails,
+  // the next retry will reuse the same IDs instead of creating duplicate rows.
+  save('cfg');
+
+  const payload=items.map(item=>{
+   const price=Number(item.p);
+   return {
+    id:item.db_id,
+    name:String(item.n||'Unnamed').trim(),
+    description:item.desc||null,
+    price:Number.isFinite(price)?price:0,
+    category:String(item.g||'Other'),
+    image_url:item.image_url||null,
+    is_available:item.a!==false
+   };
+  });
+  const {error:upsertError}=await sbClient.from('menu_items').upsert(payload,{onConflict:'id'});
+  if(upsertError)throw new Error('Products could not be saved: '+upsertError.message);
+
+  const keepIds=new Set(payload.map(item=>item.id));
+  const staleIds=rows.map(row=>row.id).filter(id=>!keepIds.has(id));
   if(staleIds.length){
    const {error:deleteError}=await sbClient.from('menu_items').delete().in('id',staleIds);
-   if(deleteError)throw new Error('Products were saved, but deleted products could not be removed. In Supabase, add the Admin delete menu policy. Details: '+deleteError.message);
+   if(deleteError)throw new Error('Products were saved, but old rows could not be deleted. Check the Admin delete menu policy. Details: '+deleteError.message);
   }
 
-  const {data,error:verifyError}=await sbClient.from('menu_items').select('id');
-  if(verifyError)throw new Error('Save may have completed, but database verification failed: '+verifyError.message);
-  const savedIds=new Set((data||[]).map(x=>x.id));
-  const missing=payload.filter(x=>!savedIds.has(x.id));
-  const unexpected=[...(data||[])].filter(x=>!keepIds.has(x.id));
-  if(missing.length||unexpected.length)throw new Error('Database verification did not match the local menu. Missing: '+missing.length+'; extra: '+unexpected.length+'. Check Supabase permissions and RLS policies.');
+  const {data:verified,error:verifyError}=await sbClient.from('menu_items').select('id');
+  if(verifyError)throw new Error('Save may have completed, but verification failed: '+verifyError.message);
+  const verifiedIds=new Set((verified||[]).map(row=>row.id));
+  const missing=payload.filter(item=>!verifiedIds.has(item.id));
+  const unexpected=(verified||[]).filter(row=>!keepIds.has(row.id));
+  if(missing.length||unexpected.length){
+   throw new Error('Online menu still differs from this menu. Missing: '+missing.length+'; extra: '+unexpected.length+'. Your product IDs have been saved locally, so retrying will not create new duplicates.');
+  }
   save('cfg');
   toast('✓ '+payload.length+' products saved and verified in Supabase');
   render();
@@ -386,7 +421,7 @@ function render0(){nav();cbar();$('#m').innerHTML=!ready?'…':({home,sales:sale
 $('#ic').src=ICON;tick();setInterval(tick,1000);try{localStorage.removeItem('lk')}catch(e){}
 try{const x=JSON.parse(localStorage.getItem('cr')||'{}');M=x.M||{};Object.assign(cfg,x.cfg||{})}catch(e){}
 try{const z=JSON.parse(localStorage.getItem('ci')||'null');if(z)IMG=z}catch(e){}
-norm();ready=true;if(!cfg.ms)seedMenu();sbRefresh().then(()=>{if(sbSession)render()});render();
+norm();ready=true;seedMenu();sbRefresh().then(()=>{if(sbSession)render()});render();
 if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script></body></html>
