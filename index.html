@@ -332,21 +332,30 @@ async function sbPushMenu(){
   if(existingError)throw new Error('Could not read the current online menu: '+existingError.message);
   const rows=Array.isArray(existing)?existing:[];
   const used=new Set();
+  const existingIds=new Set(rows.map(row=>String(row.id)));
   const normKey=(name,category)=>String(name||'').trim().toLowerCase()+'||'+String(category||'Other').trim().toLowerCase();
   const byName=new Map();
   rows.forEach(row=>{
    const key=normKey(row.name,row.category);
    if(!byName.has(key))byName.set(key,[]);
-   byName.get(key).push(row.id);
+   byName.get(key).push(String(row.id));
   });
 
+  // Reconcile stale locally saved IDs against existing rows by product name/category.
+  // Keep a known existing ID (it may represent a product the admin renamed), but
+  // if the saved ID is absent online, prefer the matching existing row before
+  // creating a new UUID. This prevents duplicate rows after earlier failed syncs.
   items.forEach(item=>{
-   let id=item.db_id;
+   let id=item.db_id?String(item.db_id):'';
    if(!id||used.has(id)){
     const matches=byName.get(normKey(item.n,item.g))||[];
     id=matches.find(candidate=>!used.has(candidate))||crypto.randomUUID();
-    item.db_id=id;
+   }else if(!existingIds.has(id)){
+    const matches=byName.get(normKey(item.n,item.g))||[];
+    const match=matches.find(candidate=>!used.has(candidate));
+    if(match)id=match;
    }
+   item.db_id=id;
    used.add(id);
   });
   // Persist the IDs before making network changes. If a later operation fails,
