@@ -421,7 +421,7 @@ function render0(){nav();cbar();$('#m').innerHTML=!ready?'…':({home,sales:sale
 $('#ic').src=ICON;tick();setInterval(tick,1000);try{localStorage.removeItem('lk')}catch(e){}
 try{const x=JSON.parse(localStorage.getItem('cr')||'{}');M=x.M||{};Object.assign(cfg,x.cfg||{})}catch(e){}
 try{const z=JSON.parse(localStorage.getItem('ci')||'null');if(z)IMG=z}catch(e){}
-norm();ready=true;seedMenu();sbRefresh().then(()=>{if(sbSession)render()});render();
+norm();ready=true;if(!cfg.recovered23){seedMenu();cfg.recovered23=1;save('cfg')}else if(!cfg.ms){seedMenu()}sbRefresh().then(()=>{if(sbSession)render()});render();
 if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script></body></html>
