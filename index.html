@@ -332,8 +332,9 @@ async function sbPushMenu(){
   if(existingError)throw new Error('Could not read the current online menu: '+existingError.message);
   const rows=Array.isArray(existing)?existing:[];
   const used=new Set();
-  const existingIds=new Set(rows.map(row=>String(row.id)));
+  const existingById=new Map(rows.map(row=>[String(row.id),row]));
   const normKey=(name,category)=>String(name||'').trim().toLowerCase()+'||'+String(category||'Other').trim().toLowerCase();
+  const localKeys=new Set(items.map(item=>normKey(item.n,item.g)));
   const byName=new Map();
   rows.forEach(row=>{
    const key=normKey(row.name,row.category);
@@ -341,19 +342,20 @@ async function sbPushMenu(){
    byName.get(key).push(String(row.id));
   });
 
-  // Reconcile stale locally saved IDs against existing rows by product name/category.
-  // Keep a known existing ID (it may represent a product the admin renamed), but
-  // if the saved ID is absent online, prefer the matching existing row before
-  // creating a new UUID. This prevents duplicate rows after earlier failed syncs.
+  // Reconcile IDs against the actual row contents. A saved ID is retained when
+  // it still points to this product, or when its old row name is not another
+  // product in the current local menu (allowing an intentional product rename).
+  // If the ID currently belongs to a different product in this menu, rematch by
+  // name/category instead of overwriting that other product's database row.
   items.forEach(item=>{
+   const key=normKey(item.n,item.g);
    let id=item.db_id?String(item.db_id):'';
-   if(!id||used.has(id)){
-    const matches=byName.get(normKey(item.n,item.g))||[];
+   const linkedRow=id?existingById.get(id):null;
+   const linkedKey=linkedRow?normKey(linkedRow.name,linkedRow.category):'';
+   const idBelongsToAnotherLocalProduct=!!linkedRow&&linkedKey!==key&&localKeys.has(linkedKey);
+   if(!id||used.has(id)||!linkedRow||idBelongsToAnotherLocalProduct){
+    const matches=byName.get(key)||[];
     id=matches.find(candidate=>!used.has(candidate))||crypto.randomUUID();
-   }else if(!existingIds.has(id)){
-    const matches=byName.get(normKey(item.n,item.g))||[];
-    const match=matches.find(candidate=>!used.has(candidate));
-    if(match)id=match;
    }
    item.db_id=id;
    used.add(id);
