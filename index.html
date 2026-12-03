@@ -328,16 +328,20 @@ async function sbPushMenu(){
   const items=Array.isArray(cfg.mi)?cfg.mi:[];
   if(!items.length)throw new Error('Your local menu is empty. Restore/import your menu before saving.');
 
-  // Read current rows first so products without a saved db_id can be matched
-  // to their existing Supabase row by name and category. This prevents a new
-  // UUID being generated on every retry after a failed sync.
+  // Take a snapshot of the online rows before syncing.
   const {data:existing,error:existingError}=await sbClient.from('menu_items').select('id,name,category');
   if(existingError)throw new Error('Could not read the current online menu: '+existingError.message);
   const rows=Array.isArray(existing)?existing:[];
-  const used=new Set();
   const existingById=new Map(rows.map(row=>[String(row.id),row]));
   const normKey=(name,category)=>String(name||'').trim().toLowerCase()+'||'+String(category||'Other').trim().toLowerCase();
-  const localKeys=new Set(items.map(item=>normKey(item.n,item.g)));
+
+  // Do not allow two local products with the same name/category.
+  const localCounts=new Map();
+  items.forEach(item=>{const key=normKey(item.n,item.g);localCounts.set(key,(localCounts.get(key)||0)+1)});
+  if([...localCounts.values()].some(count=>count>1))
+   throw new Error('Your local menu contains products with the same name and category. No database changes were made.');
+
+  const used=new Set();
   const byName=new Map();
   rows.forEach(row=>{
    const key=normKey(row.name,row.category);
@@ -345,30 +349,19 @@ async function sbPushMenu(){
    byName.get(key).push(String(row.id));
   });
 
-  // Refuse ambiguous local products before changing anything.
-  const localCounts=new Map();
-  items.forEach(item=>{const key=normKey(item.n,item.g);localCounts.set(key,(localCounts.get(key)||0)+1)});
-  if([...localCounts.values()].some(count=>count>1))
-   throw new Error('Your local menu contains products with the same name and category. No database changes were made.');
-
-  // Preserve an exact saved link. If no valid link exists, only match a single
-  // remote row; never guess between duplicate database rows.
+  // Keep each product's saved database ID. If it has no valid ID, reuse an
+  // existing row with the same name/category; otherwise create a new UUID.
   for(const item of items){
    const key=normKey(item.n,item.g);
    let id=item.db_id?String(item.db_id):'';
    const linkedRow=id?existingById.get(id):null;
-   const linkedKey=linkedRow?normKey(linkedRow.name,linkedRow.category):'';
-   const idBelongsToAnotherLocalProduct=!!linkedRow&&linkedKey!==key&&localKeys.has(linkedKey);
-   if(!id||used.has(id)||!linkedRow||idBelongsToAnotherLocalProduct){
-    const matches=(byName.get(key)||[]).filter(candidate=>!used.has(candidate));
-    if(matches.length>1)throw new Error('More than one online row matches "'+item.n+'". No database changes were made; the duplicate records need safe ID matching first.');
-    id=matches.length===1?matches[0]:crypto.randomUUID();
+   if(!linkedRow||used.has(id)){
+    const match=(byName.get(key)||[]).find(candidate=>!used.has(candidate));
+    id=match||crypto.randomUUID();
    }
    item.db_id=id;
    used.add(id);
   }
-  // Persist the IDs before making network changes. If a later operation fails,
-  // the next retry will reuse the same IDs instead of creating duplicate rows.
   save('cfg');
 
   const payload=items.map(item=>{
@@ -383,22 +376,35 @@ async function sbPushMenu(){
     is_available:item.a!==false
    };
   });
+
+  // First insert new products and update existing products.
   const {error:upsertError}=await sbClient.from('menu_items').upsert(payload,{onConflict:'id'});
   if(upsertError)throw new Error('Products could not be saved: '+upsertError.message);
 
-  // Never delete remote rows automatically. Verify every row we intended to
-  // save, while leaving unrelated/duplicate historical rows untouched.
+  // Delete every online row that is not part of the current local menu.
+  // This makes Supabase an exact mirror of the menu after a successful save.
+  const keepIds=new Set(payload.map(item=>String(item.id)));
+  const extraIds=rows.map(row=>String(row.id)).filter(id=>!keepIds.has(id));
+  if(extraIds.length){
+   const {error:deleteError}=await sbClient.from('menu_items').delete().in('id',extraIds);
+   if(deleteError)throw new Error('Products were saved, but old/deleted rows could not be removed: '+deleteError.message);
+  }
+
+  // Verify that the online table now contains exactly the current menu.
   const {data:verified,error:verifyError}=await sbClient.from('menu_items').select('id,name,category');
   if(verifyError)throw new Error('Save may have completed, but verification failed: '+verifyError.message);
-  const verifiedById=new Map((verified||[]).map(row=>[String(row.id),row]));
+  const verifiedRows=Array.isArray(verified)?verified:[];
+  const verifiedById=new Map(verifiedRows.map(row=>[String(row.id),row]));
   const missing=payload.filter(item=>{
    const row=verifiedById.get(String(item.id));
    return !row||String(row.name).trim()!==item.name||normKey(row.name,row.category)!==normKey(item.name,item.category);
   });
-  if(missing.length)throw new Error('The database did not confirm '+missing.length+' of the saved products. No online rows were automatically deleted.');
-  const extraCount=Math.max(0,(verified||[]).length-payload.length);
+  const unexpected=verifiedRows.filter(row=>!keepIds.has(String(row.id)));
+  if(missing.length||unexpected.length||verifiedRows.length!==payload.length)
+   throw new Error('The database did not confirm an exact match. Saved products: '+payload.length+'; online rows: '+verifiedRows.length+'. Check the Supabase table and permissions.');
+
   save('cfg');
-  toast('✓ '+payload.length+' products saved and verified'+(extraCount?' · '+extraCount+' older/extra rows left untouched':''));
+  toast('✓ Menu synced: '+payload.length+' products. Additions, edits and deletions are saved online.');
   render();
  }catch(e){toast('⚠ Save failed: '+(e.message||'check Supabase permissions'));}
  finally{sbBusy=false;}
